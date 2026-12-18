@@ -1,0 +1,331 @@
+"""
+XRP perpetual futures: mechanical SMC / ICT strategy backtest.
+
+Data: OKX XRP-USDT-SWAP public klines (no key). Costs: taker fee + slippage per side,
+plus perp funding for the days a position is held.
+
+Every rule here is deterministic and stated in README.md. No discretionary step.
+"""
+import numpy as np
+import pandas as pd
+import json
+
+
+# ---------------------------------------------------------------- data
+
+def load(path):
+    df = pd.read_csv(path, header=None,
+                     names=['ts', 'o', 'h', 'l', 'c', 'vol', 'volccy', 'volquote', 'confirm'])
+    df = df[df['confirm'] == 1].drop_duplicates('ts').sort_values('ts').reset_index(drop=True)
+    df['dt'] = pd.to_datetime(df['ts'], unit='ms', utc=True)
+    for col in ['o', 'h', 'l', 'c', 'vol']:
+        df[col] = df[col].astype(float)
+    return df
+
+
+def atr_wilder(h, l, c, n=14):
+    tr = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+    out = np.full(len(h), np.nan)
+    if len(tr) < n:
+        return out
+    a = np.empty(len(tr))
+    a[:] = np.nan
+    a[n - 1] = tr[:n].mean()
+    for i in range(n, len(tr)):
+        a[i] = (a[i - 1] * (n - 1) + tr[i]) / n
+    out[1:] = a
+    return out
+
+
+def daily_trend(df, ema_n=50):
+    """+1 if previous completed UTC day closed above its EMA50, -1 below, 0 unknown."""
+    d = df.set_index('dt')['c'].resample('1D').last().dropna()
+    ema = d.ewm(span=ema_n, adjust=False).mean()
+    sig = np.where(d.values > ema.values, 1, -1)
+    prev = pd.Series(sig, index=d.index).shift(1)          # only completed days
+    day = df['dt'].dt.floor('1D')
+    return day.map(prev).fillna(0).astype(int).values
+
+
+def build_ctx(df, k=2):
+    o, h, l, c = (df[x].values for x in ('o', 'h', 'l', 'c'))
+    n = len(c)
+    ph = np.zeros(n, bool)
+    pl = np.zeros(n, bool)
+    for i in range(k, n - k):
+        if h[i] > h[i - k:i].max() and h[i] > h[i + 1:i + k + 1].max():
+            ph[i] = True
+        if l[i] < l[i - k:i].min() and l[i] < l[i + 1:i + k + 1].min():
+            pl[i] = True
+    last_sh = np.full(n, -1)
+    last_sl = np.full(n, -1)
+    ch = cl = -1
+    for t in range(n):
+        j = t - k
+        if j >= 0:
+            if ph[j]:
+                ch = j
+            if pl[j]:
+                cl = j
+        last_sh[t] = ch
+        last_sl[t] = cl
+    return dict(df=df, o=o, h=h, l=l, c=c, ts=df['ts'].values, dt=df['dt'].values,
+                n=n, k=k, atr=atr_wilder(h, l, c, 14), last_sh=last_sh, last_sl=last_sl,
+                trend=daily_trend(df))
+
+
+# ---------------------------------------------------------------- engine
+
+DEFAULTS = dict(
+    pivot_k=2,
+    fvg_window=8,        # bars after the sweep in which the FVG must form
+    entry_window=16,     # bars the limit order stays live
+    rmult=2.0,           # target in R
+    variant='fvg',       # 'fvg' | 'fvg_mss' | 'ob' | 'fvg_nosweep'
+    use_trend=False,
+    min_gap_atr=0.0,     # FVG must be at least this many ATR wide
+    stop_buffer_atr=0.10,
+    min_risk_pct=0.0025, # skip setups whose stop distance is under 0.25% of price
+    max_hold=None,       # bars; None = exit only at stop/target
+    fee=0.0005,          # taker, per side
+    slip=0.0002,         # per side
+    funding_8h=0.0001,   # per 8h funding event, paid by longs when positive
+    same_bar_stop=False,
+    fill_margin=0.0,      # price must trade this far through the limit for a fill
+    min_risk_atr=0.0,     # stop distance must be at least this many ATR
+    warmup=300,
+)
+
+
+def simulate(ctx, p=None, trades_out=None):
+    q = dict(DEFAULTS)
+    if p:
+        q.update(p)
+    o, h, l, c, ts, atr = ctx['o'], ctx['h'], ctx['l'], ctx['c'], ctx['ts'], ctx['atr']
+    last_sh, last_sl, trend = ctx['last_sh'], ctx['last_sl'], ctx['trend']
+    n = ctx['n']
+    fee_slip = q['fee'] + q['slip']
+    trades = []
+    pos = None
+    pend = None
+    start = max(q['warmup'], 20)
+
+    def close_trade(t, exit_px, reason):
+        d = pos['dir']
+        risk = pos['risk']
+        gross = d * (exit_px - pos['entry']) / risk
+        cost = 2 * fee_slip * pos['entry'] / risk
+        # funding: events at 00/08/16 UTC inside the hold
+        t0, t1 = pos['entry_ts'], ts[t]
+        nf = 0
+        if t1 > t0:
+            nf = int(t1 // 28800000) - int(t0 // 28800000)
+        fund = q['funding_8h'] * nf * pos['entry'] / risk * d
+        net = gross - cost - fund
+        trades.append(dict(
+            entry_time=str(pd.Timestamp(pos['entry_ts'], unit='ms', tz='UTC')),
+            exit_time=str(pd.Timestamp(ts[t], unit='ms', tz='UTC')),
+            dir='long' if d > 0 else 'short',
+            entry=round(pos['entry'], 5), stop=round(pos['stop'], 5),
+            target=round(pos['target'], 5), exit=round(exit_px, 5),
+            risk_pct_of_price=round(risk / pos['entry'] * 100, 3),
+            gross_R=round(gross, 4), cost_R=round(cost, 4), funding_R=round(fund, 4),
+            net_R=round(net, 4), bars_held=int(t - pos['entry_bar']),
+            hours_held=round((ts[t] - pos['entry_ts']) / 3.6e6, 1),
+            reason=reason, variant=q['variant'],
+            sweep_time=str(pd.Timestamp(pos['sweep_ts'], unit='ms', tz='UTC')),
+        ))
+
+    for t in range(start, n):
+        # ---------------- open position ----------------
+        if pos is not None:
+            d = pos['dir']
+            stop, tgt = pos['stop'], pos['target']
+            hit_stop = (l[t] <= stop) if d > 0 else (h[t] >= stop)
+            hit_tgt = (h[t] >= tgt) if d > 0 else (l[t] <= tgt)
+            exit_px = reason = None
+            if hit_stop:
+                exit_px = min(stop, o[t]) if (d > 0 and o[t] < stop) else (
+                    max(stop, o[t]) if (d < 0 and o[t] > stop) else stop)
+                reason = 'stop'
+            elif hit_tgt:
+                exit_px = max(tgt, o[t]) if (d > 0 and o[t] > tgt) else (
+                    min(tgt, o[t]) if (d < 0 and o[t] < tgt) else tgt)
+                reason = 'target'
+            elif q['max_hold'] and (t - pos['entry_bar']) >= q['max_hold']:
+                exit_px, reason = c[t], 'time'
+            if exit_px is not None:
+                close_trade(t, exit_px, reason)
+                pos = None
+            continue
+
+        # ---------------- pending setup ----------------
+        if pend is not None:
+            d = pend['dir']
+            # invalidation: structure broken before the order filled
+            if d > 0:
+                if c[t] < pend['zone_bot'] or l[t] < pend['sweep_ext']:
+                    pend = None
+                    continue
+            else:
+                if c[t] > pend['zone_top'] or h[t] > pend['sweep_ext']:
+                    pend = None
+                    continue
+            if pend['stage'] == 'fvg':
+                fvg = None
+                if t - 2 >= 0:
+                    if d > 0 and l[t] > h[t - 2]:
+                        fvg = (h[t - 2], l[t])
+                    elif d < 0 and h[t] < l[t - 2]:
+                        fvg = (h[t], l[t - 2])
+                if fvg is not None and (fvg[1] - fvg[0]) >= q['min_gap_atr'] * atr[t]:
+                    ok = True
+                    if q['variant'] == 'fvg_mss':
+                        j = last_sh[t] if d > 0 else last_sl[t]
+                        ok = (j >= 0) and ((c[t] > h[j]) if d > 0 else (c[t] < l[j]))
+                    if q['variant'] == 'ob':
+                        ob = None
+                        for b in range(t - 1, pend['sweep_bar'] - 1, -1):
+                            if (d > 0 and c[b] < o[b]) or (d < 0 and c[b] > o[b]):
+                                ob = b
+                                break
+                        if ob is not None:
+                            fvg = (min(o[ob], c[ob]), max(o[ob], c[ob]))
+                        ok = True
+                    if ok:
+                        zb, zt = fvg
+                        pend.update(stage='retest', zone_bot=zb, zone_top=zt,
+                                    limit=(zb + zt) / 2, expiry=t + q['entry_window'])
+                elif t - pend['sweep_bar'] > q['fvg_window']:
+                    pend = None
+                continue
+            # retest stage: limit order live
+            filled = (l[t] <= pend['limit'] * (1 - q['fill_margin'])) if d > 0 else (h[t] >= pend['limit'] * (1 + q['fill_margin']))
+            if filled:
+                entry = min(o[t], pend['limit']) if d > 0 else max(o[t], pend['limit'])
+                stop = pend['sweep_ext'] - d * q['stop_buffer_atr'] * atr[t]
+                risk = (entry - stop) * d
+                if risk > 0 and risk / entry >= q['min_risk_pct'] and risk >= q['min_risk_atr'] * atr[t]:
+                    pos = dict(dir=d, entry=entry, stop=stop, risk=risk,
+                               target=entry + d * q['rmult'] * risk,
+                               entry_bar=t, entry_ts=ts[t], sweep_ts=pend['sweep_ts'])
+                    if q['same_bar_stop'] and ((l[t] <= stop) if d > 0 else (h[t] >= stop)):
+                        close_trade(t, stop, 'stop')
+                        pos = None
+                pend = None
+                continue
+            if t >= pend['expiry']:
+                pend = None
+            continue
+
+        # ---------------- flat: look for a setup ----------------
+        if q['use_trend']:
+            tr = trend[t]
+        else:
+            tr = 0
+        d = 0
+        ext = None
+        if q['variant'] == 'fvg_nosweep':
+            # ablation: FVG retest with no liquidity sweep at all
+            if t - 2 >= 0:
+                if l[t] > h[t - 2]:
+                    d, ext, zb, zt = 1, h[t - 2], h[t - 2], l[t]
+                elif h[t] < l[t - 2]:
+                    d, ext, zb, zt = -1, l[t - 2], h[t], l[t - 2]
+            if d and ((tr > 0 and d < 0) or (tr < 0 and d > 0)):
+                d = 0
+            if d:
+                if (zt - zb) < q['min_gap_atr'] * atr[t]:
+                    d = 0
+                else:
+                    pend = dict(dir=d, stage='retest', zone_bot=zb, zone_top=zt,
+                                limit=(zb + zt) / 2, sweep_ext=ext, sweep_bar=t,
+                                sweep_ts=ts[t], expiry=t + q['entry_window'])
+            continue
+
+        jl, js = last_sl[t], last_sh[t]
+        if jl >= 0 and l[t] < l[jl] and c[t] > l[jl]:
+            d, ext = 1, l[t]
+        elif js >= 0 and h[t] > h[js] and c[t] < h[js]:
+            d, ext = -1, h[t]
+        if d == 0:
+            continue
+        if (tr > 0 and d < 0) or (tr < 0 and d > 0):
+            continue
+        pend = dict(dir=d, stage='fvg', sweep_ext=ext, sweep_bar=t, sweep_ts=ts[t],
+                    zone_bot=ext if d < 0 else -np.inf, zone_top=-np.inf if d < 0 else ext,
+                    expiry=t + q['fvg_window'] + q['entry_window'])
+        # zone_bot/top are placeholders until the FVG exists; invalidation uses sweep_ext too
+        pend['zone_bot'] = -np.inf
+        pend['zone_top'] = np.inf
+
+    if trades_out is not None:
+        trades_out.extend(trades)
+    return trades
+
+
+# ---------------------------------------------------------------- metrics
+
+def metrics(trades, ctx, start_ts, end_ts, risk_frac=0.01, col='net_R'):
+    if not trades:
+        return dict(n=0)
+    tr = pd.DataFrame(trades)
+    tr = tr[(pd.to_datetime(tr['entry_time']) >= start_ts) & (pd.to_datetime(tr['entry_time']) < end_ts)]
+    if len(tr) == 0:
+        return dict(n=0)
+    r = tr[col].values
+    eq = np.cumprod(1 + risk_frac * r)
+    peak = np.maximum.accumulate(eq)
+    dd = (eq / peak - 1).min() * 100
+    wins = r[r > 0]
+    losses = r[r <= 0]
+    days = (end_ts - start_ts).days
+    trades_per_year = len(r) / (days / 365.25)
+    # daily equity curve for Sharpe
+    tr['exit_dt'] = pd.to_datetime(tr['exit_time'])
+    s = pd.Series(1 + risk_frac * r, index=tr['exit_dt'].values).sort_index()
+    curve = s.cumprod().resample('1D').ffill().fillna(1.0)
+    dret = curve.pct_change().dropna()
+    sharpe = float(dret.mean() / dret.std() * np.sqrt(365)) if len(dret) > 5 and dret.std() > 0 else np.nan
+    return dict(
+        n=int(len(r)),
+        win_rate=round(100 * (r > 0).mean(), 1),
+        expectancy_R=round(float(r.mean()), 4),
+        avg_win_R=round(float(wins.mean()), 3) if len(wins) else 0.0,
+        avg_loss_R=round(float(losses.mean()), 3) if len(losses) else 0.0,
+        profit_factor=round(float(wins.sum() / abs(losses.sum())), 2) if len(losses) and losses.sum() != 0 else np.nan,
+        total_R=round(float(r.sum()), 1),
+        max_dd_pct=round(float(dd), 1),
+        cagr_pct=round(float((eq[-1] ** (365.25 / days) - 1) * 100), 1) if days > 0 else np.nan,
+        sharpe=round(sharpe, 2) if sharpe == sharpe else None,
+        avg_hours=round(float(tr['hours_held'].mean()), 1),
+        trades_per_year=round(trades_per_year, 1),
+        pct_target=round(100 * (tr['reason'] == 'target').mean(), 1),
+        pct_stop=round(100 * (tr['reason'] == 'stop').mean(), 1),
+        long_share=round(100 * (tr['dir'] == 'long').mean(), 1),
+        gross_expectancy_R=round(float(tr['gross_R'].mean()), 4),
+        t_stat=round(float(r.mean() / r.std(ddof=1) * np.sqrt(len(r))), 2) if len(r) > 2 and r.std(ddof=1) > 0 else None,
+        expectancy_ci95=_boot(r),
+        win_rate_ci95=[round(100*float(x),1) for x in _boot_prop(r>0)],
+        cost_per_trade_R=round(float((tr['cost_R'] + tr['funding_R']).mean()), 4),
+    )
+
+
+def _boot(r, n=10000, seed=3):
+    rng = np.random.default_rng(seed)
+    m = rng.choice(r, size=(n, len(r)), replace=True).mean(axis=1)
+    return [round(float(np.percentile(m, 2.5)), 3), round(float(np.percentile(m, 97.5)), 3)]
+
+
+def _boot_prop(x, n=10000, seed=4):
+    rng = np.random.default_rng(seed)
+    m = rng.choice(x.astype(float), size=(n, len(x)), replace=True).mean(axis=1)
+    return [np.percentile(m, 2.5), np.percentile(m, 97.5)]
+
+
+def equity_curve(trades, risk_frac=0.01, col='net_R'):
+    tr = pd.DataFrame(trades)
+    tr['exit_dt'] = pd.to_datetime(tr['exit_time'])
+    tr = tr.sort_values('exit_dt')
+    tr['equity'] = (1 + risk_frac * tr[col]).cumprod()
+    return tr[['exit_dt', 'equity', 'net_R']]
