@@ -1,7 +1,11 @@
 """
-Robustness checks that are not the headline. Writes results/checks.md.
+Checks that are not the headline: data integrity, the fill-precedence invariant, and the
+cost decomposition. Writes results/checks.md.
 
   python src/checks.py
+
+The invariant check is the important one. If it fails, the look-ahead documented in
+BUG.md is back and every number in results/ is wrong.
 """
 import json, os
 import numpy as np
@@ -10,79 +14,85 @@ import smc
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA, RES = os.path.join(HERE, 'data'), os.path.join(HERE, 'results')
-RISK = 0.01
-BASE = dict(variant='fvg', rmult=2.0)
+COSTS = dict(entry_cost=0.0005, exit_cost=0.0005, stop_slip=0.0002)
 
 
-def brief(tr):
-    r = np.array([x['net_R'] for x in tr])
-    if len(r) == 0:
-        return dict(n=0, win_rate=0.0, expectancy_R=0.0)
-    return dict(n=int(len(r)), win_rate=round(100 * float((r > 0).mean()), 1),
-                expectancy_R=round(float(r.mean()), 3),
-                t_stat=round(float(r.mean() / r.std(ddof=1) * np.sqrt(len(r))), 2))
+def data_checks(path, label, lines):
+    df = smc.load(path)
+    dt = pd.to_datetime(df['ts'], unit='ms', utc=True)
+    gaps = int((dt.diff().dropna() != pd.Timedelta(hours=1)).sum()) if label != '4h' else None
+    flat = int(((df['h'] == df['l'])).sum())
+    dup = int(df['ts'].duplicated().sum())
+    lines.append(f"- {label}: {len(df)} bars, {dt.iloc[0]} to {dt.iloc[-1]}, "
+                 f"{dup} duplicate timestamps, {flat} bars with no range"
+                 + (f", {gaps} irregular intervals" if gaps is not None else ""))
+    return df
+
+
+def invariant_check(lines):
+    """A resting order fills before the close can cancel it.
+
+    Built by hand: a zigzag that leaves a confirmed swing low at 102.8, a bar that sweeps
+    it and closes back above, a bar that leaves a gap above it, then a bar that trades
+    through the gap midpoint and closes below the bottom of the gap. The corrected engine
+    must take that trade; the legacy ordering must not.
+    """
+    pat = [(104.0, 104.6, 103.4, 104.2), (104.2, 105.0, 103.8, 104.4),
+           (104.4, 104.4, 102.8, 103.0), (103.0, 105.0, 103.8, 104.6)]
+    px = [pat[i % 4] for i in range(60)]
+    px += [(103.6, 103.9, 103.2, 103.5),   # quiet bar
+           (103.5, 103.6, 102.2, 103.4),   # sweep below the swing low, closes back above
+           (103.4, 104.6, 104.0, 104.4),   # gap: low above the high two bars back
+           (104.4, 104.45, 103.5, 103.6)]  # fills the midpoint, closes below the gap bottom
+    px += [(103.6, 103.7, 102.0, 102.2)] * 4 + [(102.2, 102.4, 102.0, 102.3)] * 6
+    bars = [dict(ts=1_600_000_000_000 + i * 3_600_000, o=o, h=h, l=l, c=c, vol=1)
+            for i, (o, h, l, c) in enumerate(px)]
+    df = pd.DataFrame(bars)
+    df['dt'] = pd.to_datetime(df['ts'], unit='ms', utc=True)
+    ctx = smc.build_ctx(df)
+    p = dict(COSTS)
+    p.update(fill_before_invalidation=True, warmup=5, min_risk_pct=0.0)
+    corrected = smc.simulate(ctx, p)
+    p_bug = dict(p)
+    p_bug['fill_before_invalidation'] = False
+    legacy = smc.simulate(ctx, p_bug)
+    ok = len(corrected) > len(legacy)
+    lines.append("- fill precedence: the invariant takes {} trade(s), the look-ahead takes {}. {}".format(
+        len(corrected), len(legacy), "PASS" if ok else "**FAIL: the look-ahead is back**"))
+    return ok
+
+
+def costs(lines):
+    df = smc.load(os.path.join(DATA, 'xrp_1h.csv'))
+    ctx = smc.build_ctx(df)
+    tr = smc.simulate(ctx, dict(COSTS))
+    if not tr:
+        return
+    t = pd.DataFrame(tr)
+    gross, cost = t['gross_R'].mean(), (t['cost_R'] + t['funding_R']).mean()
+    lines.append(f"- costs: {cost:.3f}R a trade against a gross edge of {gross:.3f}R, "
+                 f"which is {100 * cost / gross:.0f}% of the edge.")
 
 
 def main():
-    L = ['# Robustness checks\n\nWritten by `src/checks.py`.\n']
-    for lab in ['1h', '4h']:
-        df = smc.load(os.path.join(DATA, f'xrp_{lab}.csv'))
-        ctx = smc.build_ctx(df, 2)
-        L.append(f'\n## XRP {lab}\n')
-
-        L.append('\n### Limit-order fill assumption\n')
-        L.append('A fill needs only the low (long) or high (short) to touch the limit. '
-                 'Requiring price to trade *through* the limit by 2, 5 and 10 bp tests whether '
-                 'the result depends on optimistic fills.\n')
-        L.append('| fill requires | trades | win rate | expectancy R | t-stat |')
-        L.append('|---|---|---|---|---|')
-        for fm in [0.0, 0.0002, 0.0005, 0.001]:
-            b = brief(smc.simulate(ctx, dict(BASE, fill_margin=fm)))
-            L.append(f'| touch the limit | {b["n"]} | {b["win_rate"]}% | {b["expectancy_R"]} | {b["t_stat"]} |'
-                     if fm == 0 else
-                     f'| {fm*1e4:.0f} bp through | {b["n"]} | {b["win_rate"]}% | {b["expectancy_R"]} | {b["t_stat"]} |')
-
-        L.append('\n### Minimum stop distance\n')
-        L.append('Measured in ATR(14) at entry. A very tight stop inflates the R multiple of a '
-                 'small move, so this tests whether the edge survives a normal-sized stop.\n')
-        L.append('| minimum risk | trades | win rate | expectancy R | t-stat |')
-        L.append('|---|---|---|---|---|')
-        for mra in [0.0, 0.5, 1.0]:
-            b = brief(smc.simulate(ctx, dict(BASE, min_risk_atr=mra)))
-            L.append(f'| {mra:g} ATR | {b["n"]} | {b["win_rate"]}% | {b["expectancy_R"]} | {b["t_stat"]} |')
-
-        L.append('\n### Components, at a comparable stop size (0.5 ATR minimum)\n')
-        L.append('`fvg_nosweep` is the same FVG retest with no liquidity sweep in front of it; '
-                 '`fvg_mss` adds a market-structure break; `ob` enters at the order block instead '
-                 'of the gap midpoint.\n')
-        L.append('| variant | trend filter | trades | win rate | expectancy R | t-stat |')
-        L.append('|---|---|---|---|---|---|')
-        for v in ['fvg', 'fvg_mss', 'ob', 'fvg_nosweep']:
-            for tf in [False, True]:
-                b = brief(smc.simulate(ctx, dict(BASE, variant=v, use_trend=tf, min_risk_atr=0.5)))
-                L.append(f'| {v} | {"on" if tf else "off"} | {b["n"]} | {b["win_rate"]}% | '
-                         f'{b["expectancy_R"]} | {b["t_stat"]} |')
-
-        L.append('\n### Exit sequencing\n')
-        b1 = brief(smc.simulate(ctx, dict(BASE)))
-        b2 = brief(smc.simulate(ctx, dict(BASE, same_bar_stop=True)))
-        L.append('When a bar touches both the stop and the target the stop is taken. '
-                 'Allowing a stop on the entry bar itself changes '
-                 f'{b1["n"]} trades / {b1["expectancy_R"]}R to {b2["n"]} / {b2["expectancy_R"]}R.\n')
-
-        L.append('\n### Costs\n')
-        L.append('| costs | trades | expectancy R | profit factor |')
-        L.append('|---|---|---|---|')
-        for name, over in [('none', dict(fee=0, slip=0, funding_8h=0)),
-                           ('fees only (0.05%/side)', dict(fee=0.0005, slip=0, funding_8h=0)),
-                           ('fees + 2bp slippage + funding', dict()),
-                           ('double that', dict(fee=0.001, slip=0.0004, funding_8h=0.0002))]:
-            m = smc.metrics(smc.simulate(ctx, dict(BASE, **over)), ctx,
-                            df['dt'].iloc[0], df['dt'].iloc[-1] + pd.Timedelta(hours=1), RISK)
-            L.append(f'| {name} | {m["n"]} | {m["expectancy_R"]} | {m["profit_factor"]} |')
-
-    open(os.path.join(RES, 'checks.md'), 'w').write('\n'.join(L) + '\n')
-    print('wrote results/checks.md')
+    lines = ["# Checks", "", "## Data", ""]
+    data_checks(os.path.join(DATA, 'xrp_1h.csv'), 'XRP 1h', lines)
+    if os.path.exists(os.path.join(DATA, 'eth_1h.csv')):
+        data_checks(os.path.join(DATA, 'eth_1h.csv'), 'ETH 1h', lines)
+    lines += ["", "## The fill-precedence invariant", "",
+              "Within one bar: fills on resting orders, then clock cancels, then structure "
+              "invalidations that depend on the close. Any change that reorders these brings "
+              "back the look-ahead in BUG.md.", ""]
+    invariant_check(lines)
+    lines += ["", "## Cost decomposition", ""]
+    costs(lines)
+    lines += ["", "## What is not checked", "",
+              "- Real fills. Nothing here has run against a matching engine with real money.",
+              "- The venue's own candle construction. If OKX's bars differ from a trader's, "
+              "the fills differ too.", ""]
+    os.makedirs(RES, exist_ok=True)
+    open(os.path.join(RES, 'checks.md'), 'w').write("\n".join(lines))
+    print("\n".join(lines))
 
 
 if __name__ == '__main__':

@@ -2,6 +2,18 @@
 The whole study, reproducibly. Reads data/*.csv, writes results/ and results/tables.md.
 
   python src/study.py
+
+The engine defaults are the executable rules: a resting order fills before anything the
+bar's close can tell you, and the stop and target are live from the fill bar. Do not
+change those defaults. See BUG.md.
+
+Data files, from src/download.py:
+
+  data/xrp_1h.csv     OKX XRP-USDT-SWAP 1h
+  data/eth_1h.csv     OKX ETH-USDT-SWAP 1h
+
+4h bars are resampled from the 1h series on UTC boundaries, so the two books cannot
+disagree about a price.
 """
 import itertools, json, os
 import numpy as np
@@ -15,181 +27,132 @@ DATA = os.path.join(HERE, 'data')
 RES = os.path.join(HERE, 'results')
 os.makedirs(RES, exist_ok=True)
 
-BASE = dict(variant='fvg', rmult=2.0)
+COSTS = dict(entry_cost=0.0005, exit_cost=0.0005, stop_slip=0.0002)
 
 
-def windows(df, frac=0.7):
-    start = df['dt'].iloc[0]
-    end = df['dt'].iloc[-1] + pd.Timedelta(hours=1)
-    split = df['dt'].iloc[int(len(df) * frac)]
+def windows(ctx, frac=0.7):
+    start = pd.Timestamp(ctx['dt'][0]).tz_localize('UTC')
+    end = pd.Timestamp(ctx['dt'][-1]).tz_localize('UTC') + pd.Timedelta(hours=1)
+    split = pd.Timestamp(ctx['dt'][int(ctx['n'] * frac)]).tz_localize('UTC')
     return start, split, end
 
 
-def one(path, label, with_grid=True):
-    df = smc.load(path)
-    ctxs = {k: smc.build_ctx(df, k) for k in (2, 3)}
-    start, split, end = windows(df)
-    r = dict(label=label, bars=int(len(df)), first=str(start), last=str(df['dt'].iloc[-1]),
-             split=str(split), oos_bars=int((df['dt'] >= split).sum()))
-    tr = smc.simulate(ctxs[2], BASE)
-    r['base_full'] = smc.metrics(tr, ctxs[2], start, end, RISK)
-    r['base_is'] = smc.metrics(tr, ctxs[2], start, split, RISK)
-    r['base_oos'] = smc.metrics(tr, ctxs[2], split, end, RISK)
-    r['base_full'].update(_extra(tr, ctxs[2], start, end))
-    pd.DataFrame(tr).to_csv(f'{RES}/trades_{label}.csv', index=False)
-    smc.equity_curve(tr, RISK).to_csv(f'{RES}/equity_{label}.csv', index=False)
-
-    r['rmult_table'] = []
-    for rm in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0]:
-        t = smc.simulate(ctxs[2], dict(BASE, rmult=rm))
-        r['rmult_table'].append(dict(rmult=rm, full=smc.metrics(t, ctxs[2], start, end, RISK),
-                                     is_=smc.metrics(t, ctxs[2], start, split, RISK),
-                                     oos=smc.metrics(t, ctxs[2], split, end, RISK)))
-    r['variants'] = []
-    for v in ['fvg', 'fvg_mss', 'ob', 'fvg_nosweep']:
-        for tf in [False, True]:
-            for mra in [0.0, 0.5]:
-                t = smc.simulate(ctxs[2], dict(BASE, variant=v, use_trend=tf, min_risk_atr=mra))
-                r['variants'].append(dict(variant=v, trend_filter=tf, min_risk_atr=mra,
-                                          full=smc.metrics(t, ctxs[2], start, end, RISK),
-                                          oos=smc.metrics(t, ctxs[2], split, end, RISK)))
-    r['costs'] = []
-    for name, over in [('zero costs', dict(fee=0, slip=0, funding_8h=0)),
-                       ('fees only', dict(fee=0.0005, slip=0, funding_8h=0)),
-                       ('fees + slippage + funding', dict()),
-                       ('double costs', dict(fee=0.001, slip=0.0004, funding_8h=0.0002))]:
-        t = smc.simulate(ctxs[2], dict(BASE, **over))
-        r['costs'].append(dict(scenario=name, full=smc.metrics(t, ctxs[2], start, end, RISK),
-                               oos=smc.metrics(t, ctxs[2], split, end, RISK)))
-    yr = []
-    d = pd.DataFrame(tr)
-    d['year'] = pd.to_datetime(d['entry_time']).dt.year
-    for y, g in d.groupby('year'):
-        yr.append(dict(year=int(y), n=int(len(g)), win_rate=round(100 * (g['net_R'] > 0).mean(), 1),
-                       expectancy_R=round(float(g['net_R'].mean()), 3),
-                       total_R=round(float(g['net_R'].sum()), 2)))
-    r['yearly'] = yr
-    bh = df.set_index('dt')['c']
-    dr = bh.pct_change().dropna()
-    r['buy_hold'] = dict(return_pct=round(float(bh.iloc[-1] / bh.iloc[0] - 1) * 100, 1),
-                         max_dd_pct=round(float((bh / bh.cummax() - 1).min()) * 100, 1),
-                         sharpe=round(float(dr.mean() / dr.std() * np.sqrt(365)), 2))
-    r['random_baseline'] = _random_baseline(ctxs[2], tr)
-    if with_grid:
-        grid = []
-        for k, fw, ew, rm, tf in itertools.product([2, 3], [4, 8], [8, 16], [1.0, 2.0, 3.0], [False, True]):
-            p = dict(BASE, pivot_k=k, fvg_window=fw, entry_window=ew, rmult=rm, use_trend=tf)
-            t = smc.simulate(ctxs[k], p)
-            grid.append(dict(k=k, fvg_window=fw, entry_window=ew, rmult=rm, trend=tf,
-                             is_=smc.metrics(t, ctxs[k], start, split, RISK),
-                             oos=smc.metrics(t, ctxs[k], split, end, RISK)))
-        r['grid'] = grid
-        pd.DataFrame([dict(k=g['k'], fvg_window=g['fvg_window'], entry_window=g['entry_window'],
-                           rmult=g['rmult'], trend=g['trend'],
-                           is_n=g['is_'].get('n', 0), is_win_rate=g['is_'].get('win_rate', 0),
-                           is_expectancy_R=g['is_'].get('expectancy_R', 0),
-                           oos_n=g['oos'].get('n', 0), oos_win_rate=g['oos'].get('win_rate', 0),
-                           oos_expectancy_R=g['oos'].get('expectancy_R', 0)) for g in grid]
-                      ).to_csv(f'{RES}/grid_{label}.csv', index=False)
-    return r
+def m(ctx, trades, part=None):
+    start, split, end = windows(ctx)
+    if part == 'is':
+        sel, a, b = [t for t in trades if pd.Timestamp(t['entry_time']) < split], start, split
+    elif part == 'oos':
+        sel, a, b = [t for t in trades if pd.Timestamp(t['entry_time']) >= split], split, end
+    else:
+        sel, a, b = trades, start, end
+    return smc.metrics(sel, ctx, a, b, risk_frac=RISK)
 
 
-def _extra(tr, ctx, start, end):
-    r = np.array([x['net_R'] for x in tr])
-    mx = cur = 0
-    for v in r:
-        cur = cur + 1 if v <= 0 else 0
-        mx = max(mx, cur)
-    eq = (1 + RISK * r).cumprod()
-    peak = np.maximum.accumulate(eq)
-    dd = eq / peak - 1
-    i = int(dd.argmin())
-    peak_i = int(eq[:i + 1].argmax())
-    rec = np.where(eq[i:] >= eq[peak_i])[0]
-    t = pd.to_datetime([x['exit_time'] for x in tr])
-    return dict(exposure_pct=round(100 * sum(x['bars_held'] for x in tr) / ctx['n'], 1),
-                max_consec_losses=mx,
-                best_trade_R=round(float(r.max()), 2),
-                worst_trade_R=round(float(r.min()), 2),
-                median_risk_pct=round(float(np.median([x['risk_pct_of_price'] for x in tr])), 2),
-                underwater_pct=round(100 * float((dd < -0.005).mean()), 1),
-                dd_peak=str(t[peak_i].date()), dd_trough=str(t[i].date()),
-                dd_recovered=str(t[i + rec[0]].date()) if len(rec) else 'not yet')
+def resample_4h(path):
+    df = smc.load(path).set_index('dt')
+    r = df.resample('4h').agg({'o': 'first', 'h': 'max', 'l': 'min', 'c': 'last', 'vol': 'sum'}).dropna().reset_index()
+    r['ts'] = (r['dt'].astype('int64') // 10 ** 6)
+    return smc.build_ctx(r[['ts', 'o', 'h', 'l', 'c', 'vol', 'dt']])
 
 
-def _random_baseline(ctx, tr, n=4000, seed=7):
-    rng = np.random.default_rng(seed)
-    o, h, l, c = ctx['o'], ctx['h'], ctx['l'], ctx['c']
-    risk_pct = float(np.median([x['risk_pct_of_price'] for x in tr])) / 100
-    out = []
-    for _ in range(n):
-        t = int(rng.integers(300, len(c) - 200))
-        d = 1 if rng.random() < 0.5 else -1
-        entry = c[t]
-        risk = entry * risk_pct
-        stop, tgt = entry - d * risk, entry + d * 2 * risk
-        for j in range(t + 1, min(t + 400, len(c))):
-            if (l[j] <= stop) if d > 0 else (h[j] >= stop):
-                out.append(-1.0)
-                break
-            if (h[j] >= tgt) if d > 0 else (l[j] <= tgt):
-                out.append(2.0)
-                break
-    r = np.array(out) - 2 * (0.0005 + 0.0002) / risk_pct
-    return dict(n=int(len(r)), win_rate=round(100 * float((r > 0).mean()), 1),
-                expectancy_R=round(float(r.mean()), 4),
-                note=f'random entries, same 2R geometry, stop {risk_pct*100:.2f}% of price (median of real trades), same costs')
+def book(ctx, label, grid=True):
+    trades = smc.simulate(ctx, dict(COSTS))
+    out = dict(full=m(ctx, trades), is_=m(ctx, trades, 'is'), oos=m(ctx, trades, 'oos'),
+               split=str(windows(ctx)[1]))
+    pd.DataFrame(trades).to_csv(os.path.join(RES, f'trades_{label}.csv'), index=False)
+    t = pd.DataFrame(trades)
+    if len(t):
+        t['exit_dt'] = pd.to_datetime(t['exit_time'])
+        t = t.sort_values('exit_dt')
+        t['equity'] = (1 + RISK * t['net_R']).cumprod()
+        t[['exit_dt', 'equity', 'net_R']].to_csv(os.path.join(RES, f'equity_{label}.csv'), index=False)
+    if grid:
+        rows = []
+        for fw, ew, sb, rm in itertools.product([4, 8, 12], [8, 16], [0.05, 0.1, 0.2], [1.5, 2.0, 2.5]):
+            p = dict(COSTS); p.update(fvg_window=fw, entry_window=ew, stop_buffer_atr=sb, rmult=rm)
+            tr = smc.simulate(ctx, p)
+            i, o = m(ctx, tr, 'is'), m(ctx, tr, 'oos')
+            rows.append(dict(fvg_window=fw, entry_window=ew, stop_buffer_atr=sb, rmult=rm,
+                             is_exp=i.get('expectancy_R'), oos_exp=o.get('expectancy_R'),
+                             n=(i.get('n') or 0) + (o.get('n') or 0)))
+        pd.DataFrame(rows).to_csv(os.path.join(RES, f'grid_{label}.csv'), index=False)
+        out['grid'] = dict(configs=len(rows),
+                           positive_both=sum(1 for r in rows if (r['is_exp'] or 0) > 0 and (r['oos_exp'] or 0) > 0),
+                           median_oos=float(np.median([r['oos_exp'] for r in rows])))
+    return out, trades
 
 
-def md_tables(S):
-    L = []
-    a = L.append
-    a('# Generated result tables\n\nWritten by `src/study.py`. Do not edit by hand.\n')
-    for lab in ['1h', '4h']:
-        r = S[lab]
-        a(f'## {lab}\n')
-        a(f'{r["bars"]:,} bars, {r["first"][:10]} to {r["last"][:10]}. Split {r["split"][:10]} '
-          f'({r["oos_bars"]:,} out-of-sample bars).\n')
-        a('| window | trades | win rate | expectancy R | profit factor | total R | max DD | Sharpe | t-stat | expectancy 95% CI |')
-        a('|---|---|---|---|---|---|---|---|---|---|')
-        for k, name in [('base_full', 'all'), ('base_is', 'in-sample'), ('base_oos', 'out-of-sample')]:
-            m = r[k]
-            a(f'| {name} | {m["n"]} | {m["win_rate"]}% | {m["expectancy_R"]} | {m["profit_factor"]} | '
-              f'{m["total_R"]} | {m["max_dd_pct"]}% | {m["sharpe"]} | {m["t_stat"]} | {m["expectancy_ci95"]} |')
-        a(f'\nWin-rate 95% CI {r["base_full"]["win_rate_ci95"]}, {r["base_full"]["trades_per_year"]} trades/yr, '
-          f'{r["base_full"]["exposure_pct"]}% of the time in a position, longest losing run '
-          f'{r["base_full"]["max_consec_losses"]}. Buy and hold: {r["buy_hold"]}. '
-          f'Random baseline: {r["random_baseline"]}.\n')
-        a('| target | trades | win rate | expectancy R | profit factor | max DD | OOS trades | OOS win rate | OOS expectancy |')
-        a('|---|---|---|---|---|---|---|---|---|')
-        for x in r['rmult_table']:
-            f, o = x['full'], x['oos']
-            a(f'| {x["rmult"]:g}R | {f["n"]} | {f["win_rate"]}% | {f["expectancy_R"]} | {f["profit_factor"]} | '
-              f'{f["max_dd_pct"]}% | {o["n"]} | {o["win_rate"]}% | {o["expectancy_R"]} |')
-        a('')
-        if 'grid' in r:
-            g = pd.DataFrame([dict(is_exp=x['is_'].get('expectancy_R', 0), oos_exp=x['oos'].get('expectancy_R', 0),
-                                   is_wr=x['is_'].get('win_rate', 0), oos_wr=x['oos'].get('win_rate', 0),
-                                   is_n=x['is_'].get('n', 0), oos_n=x['oos'].get('n', 0)) for x in r['grid']])
-            both = int(((g.is_exp > 0) & (g.oos_exp > 0)).sum())
-            a(f'Parameter grid, 48 sets: {both}/48 positive in-sample and out-of-sample. '
-              f'IS expectancy median {g.is_exp.median():.3f} (range {g.is_exp.min():.3f} to {g.is_exp.max():.3f}), '
-              f'OOS median {g.oos_exp.median():.3f} (range {g.oos_exp.min():.3f} to {g.oos_exp.max():.3f}), '
-              f'correlation of IS to OOS {g.is_exp.corr(g.oos_exp):.2f}. '
-              f'Best-IS five sets average {g.sort_values("is_exp", ascending=False).head(5).oos_exp.mean():.3f} out of sample '
-              f'against {g.oos_exp.mean():.3f} for all sets.\n')
-    return '\n'.join(L)
+def write_tables(S):
+    L = ["# Tables", "", "Every number below comes from the corrected engine, where a resting order "
+         "fills before anything the bar's close can tell you. The superseded version of this file "
+         "reported +0.219R on 587 trades for 1h. See BUG.md.", "",
+         "## Headline", "", "| Book | Trades | Win rate | Expectancy | Profit factor | Max DD (1% risk) | Sharpe | t | 95% CI |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    for k, label in [("1h", "XRP 1h"), ("4h", "XRP 4h"), ("eth", "ETH 1h")]:
+        if k not in S:
+            continue
+        f = S[k]["full"]
+        L.append("| {} | {} | {}% | {:+.3f}R | {:.2f} | {}% | {} | {} | {} |".format(
+            label, f["n"], f["win_rate"], f["expectancy_R"], f["profit_factor"],
+            f["max_dd_pct"], f["sharpe"], f["t_stat"], f["expectancy_ci95"]))
+    L += ["", "## In sample and out of sample", "",
+          "| Book | Split | Trades | Win rate | Expectancy | Profit factor | Max DD | t |",
+          "|---|---|---|---|---|---|---|---|"]
+    for k, label in [("1h", "XRP 1h"), ("4h", "XRP 4h"), ("eth", "ETH 1h")]:
+        if k not in S:
+            continue
+        for part, pl in [("is_", "in sample"), ("oos", "out of sample")]:
+            x = S[k][part]
+            L.append("| {} | {} | {} | {}% | {:+.3f}R | {:.2f} | {}% | {} |".format(
+                label, pl, x["n"], x["win_rate"], x["expectancy_R"], x["profit_factor"],
+                x["max_dd_pct"], x["t_stat"]))
+    L += ["", "## Win rate against target, XRP 1h", "",
+          "| Target | Trades | Win rate | Expectancy | t |", "|---|---|---|---|---|"]
+    for w in S["winrate_vs_target"]:
+        L.append("| {}R | {} | {}% | {:+.3f}R | {} |".format(
+            w["rmult"], w["n"], w["win_rate"], w["expectancy_R"], w["t_stat"]))
+    L += ["", "## Parameter grid, XRP 1h", "", json.dumps(S["1h"]["grid"], indent=1), "",
+          "Under the superseded rule all 54 were positive in and out of sample. That was the tell.", "",
+          "## By year, XRP 1h", "", "| Year | Total R |", "|---|---|"]
+    for y, v in S["yearly"].items():
+        L.append("| {} | {:+.1f} |".format(y, v))
+    L.append("")
+    L.append("Months: {} up, {} down, {} total.".format(
+        S["months"]["up"], S["months"]["down"], S["months"]["total"]))
+    open(os.path.join(RES, "tables.md"), "w").write("\n".join(L) + "\n")
+
+
+def main():
+    S, T = {}, {}
+    c1 = smc.build_ctx(smc.load(os.path.join(DATA, 'xrp_1h.csv')))
+    S['1h'], T['1h'] = book(c1, '1h')
+    c4 = resample_4h(os.path.join(DATA, 'xrp_1h.csv'))
+    S['4h'], T['4h'] = book(c4, '4h', grid=True)
+    eth_path = os.path.join(DATA, 'eth_1h.csv')
+    if os.path.exists(eth_path):
+        ce = smc.build_ctx(smc.load(eth_path))
+        S['eth'], T['eth'] = book(ce, 'eth_1h', grid=False)
+
+    # win rate against target, on the 1h book
+    wr = []
+    for rm in [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]:
+        p = dict(COSTS); p['rmult'] = rm
+        x = m(c1, smc.simulate(c1, p))
+        wr.append(dict(rmult=rm, n=x.get('n'), win_rate=x.get('win_rate'),
+                       expectancy_R=x.get('expectancy_R'), t_stat=x.get('t_stat')))
+    S['winrate_vs_target'] = wr
+
+    t = pd.DataFrame(T['1h']); t['exit_dt'] = pd.to_datetime(t['exit_time'])
+    S['yearly'] = {str(y): round(float(g['net_R'].sum()), 1) for y, g in t.groupby(t['exit_dt'].dt.year)}
+    mo = t.groupby(t['exit_dt'].dt.to_period('M'))['net_R'].sum()
+    S['months'] = dict(total=int(len(mo)), up=int((mo > 0).sum()), down=int((mo < 0).sum()))
+
+    json.dump(S, open(os.path.join(RES, 'summary.json'), 'w'), indent=1, default=float)
+    write_tables(S)
+    figures.all_figures(T, S, RES)
+    print(json.dumps({k: {kk: S[k]['full'].get(kk) for kk in ('n', 'win_rate', 'expectancy_R', 't_stat')}
+                      for k in ('1h', '4h', 'eth') if k in S}, indent=1))
 
 
 if __name__ == '__main__':
-    S = {}
-    for f, lab, grid in [('xrp_1h.csv', '1h', True), ('xrp_4h.csv', '4h', True)]:
-        S[lab] = one(os.path.join(DATA, f), lab, grid)
-        print(lab, json.dumps(S[lab]['base_full'], default=str))
-    if os.path.exists(os.path.join(DATA, 'eth_1h.csv')):
-        S['eth_1h'] = one(os.path.join(DATA, 'eth_1h.csv'), 'eth_1h', False)
-        print('eth_1h', json.dumps(S['eth_1h']['base_full'], default=str))
-    json.dump(S, open(f'{RES}/summary.json', 'w'), indent=1, default=str)
-    open(f'{RES}/tables.md', 'w').write(md_tables(S))
-    figures.make(S, RES)
-    print('wrote results/summary.json, results/tables.md, results/figures/*')
+    main()

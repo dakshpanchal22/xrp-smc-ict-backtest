@@ -102,8 +102,9 @@ DEFAULTS = dict(
     daily_loss_limit_R=None,  # stop trading for the UTC day after this many R lost
     weekly_loss_limit_R=None, # stop trading for the UTC week after this many R lost
     consec_loss_halt=None,    # after this many losses in a row, stand down to the next UTC week
-    same_bar_stop=False,
-    fill_before_invalidation=False,  # a resting limit fills intra-bar, before a close-based cancel
+    same_bar_stop=True,   # the stop and target are live from the fill bar onwards
+    fill_before_invalidation=True,   # THE INVARIANT: a resting order fills before a close-based cancel.
+                                     # Set False only to reproduce the look-ahead documented in BUG.md.
     zone_invalidate_exit=False,      # after a fill, leave at the close of a bar that closes through the zone
     flat_on_fill_bar=True,           # a fill on the flat-hour bar is closed at that bar's close
     allow_setup_on_exit_bar=True,    # a trade that closes on bar t can be followed by a new setup at t's close

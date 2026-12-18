@@ -3,130 +3,111 @@ import os
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
 import numpy as np
 import pandas as pd
-from matplotlib.ticker import FuncFormatter, NullFormatter, FixedLocator
 
-BG = '#ffffff'; FG = '#251f21'; MUTED = '#585254'; ACC = '#73a89a'; WARN = '#251f21'
-BAD = '#ed313e'; GOOD = '#73a89a'
+BG = '#ffffff'; FG = '#251f21'; MUTED = '#585254'; ACC = '#2f6f4f'; BAD = '#a8412f'
 plt.rcParams.update({
     'figure.facecolor': BG, 'axes.facecolor': BG, 'savefig.facecolor': BG,
     'text.color': FG, 'axes.labelcolor': FG, 'xtick.color': MUTED, 'ytick.color': MUTED,
-    'axes.edgecolor': '#eae9ea', 'grid.color': '#eae9ea', 'font.size': 15,
-    'axes.titlesize': 16, 'axes.titleweight': 'bold', 'legend.frameon': False,
+    'axes.edgecolor': '#eae9ea', 'grid.color': '#eae9ea', 'font.size': 9,
+    'axes.grid': True, 'grid.linewidth': 0.8, 'figure.dpi': 180,
 })
 
 
 def _clean(ax):
-    for s in ('top', 'right'):
-        ax.spines[s].set_visible(False)
-    ax.grid(True, lw=0.6, alpha=0.7)
+    ax.spines[['top', 'right']].set_visible(False)
 
 
-def make(S, res_dir):
-    out = os.path.join(res_dir, 'figures')
-    os.makedirs(out, exist_ok=True)
+def equity(trades, summary, out):
+    t = pd.DataFrame(trades).copy()
+    t['exit_dt'] = pd.to_datetime(t['exit_time'])
+    t = t.sort_values('exit_dt')
+    eq = (1 + 0.01 * t['net_R']).cumprod()
+    peak = np.maximum.accumulate(eq)
+    dd = (eq / peak - 1) * 100
+    fig, ax = plt.subplots(2, 1, figsize=(7.2, 4.2), sharex=True,
+                           gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.12})
+    ax[0].plot(t['exit_dt'], eq, color=ACC, lw=1.6)
+    ax[0].fill_between(t['exit_dt'], 1, eq, color=ACC, alpha=0.08)
+    ax[0].axhline(1, color=MUTED, lw=0.8, ls=':')
+    ax[0].set_ylabel('Equity (start = 1.00)')
+    f = summary['1h']['full']
+    ax[0].set_title(f"XRP perp 1h, corrected rules, 1% risk per trade  ·  {f['n']} trades  ·  "
+                    f"{f['expectancy_R']:+.3f}R a trade", loc='left', fontsize=10, pad=10)
+    ax[0].annotate(f'x{eq.iloc[-1]:.2f}', xy=(t['exit_dt'].iloc[-1], eq.iloc[-1]), xytext=(6, 0),
+                   textcoords='offset points', color=ACC, fontweight='bold', va='center')
+    ax[1].fill_between(t['exit_dt'], dd, 0, color=BAD, alpha=0.75, lw=0)
+    ax[1].set_ylabel('Drawdown %')
+    ax[1].set_ylim(min(dd) * 1.15, 0.4)
+    ax[1].xaxis.set_major_formatter(mdates.DateFormatter('%b %y'))
+    for a in ax:
+        _clean(a)
+    plt.tight_layout()
+    plt.savefig(os.path.join(out, 'figures', 'equity_1h.png'), bbox_inches='tight')
+    plt.close()
 
-    # 1. equity and drawdown, 1h
-    tr = pd.read_csv(os.path.join(res_dir, 'trades_1h.csv'), parse_dates=['entry_time', 'exit_time'])
-    tr = tr.sort_values('exit_time')
-    eq = (1 + 0.01 * tr['net_R']).cumprod()
-    dd = (eq / eq.cummax() - 1) * 100
-    split = pd.Timestamp(S['1h']['split'])
-    fig, (a1, a2) = plt.subplots(2, 1, figsize=(7.6, 4.9), sharex=True,
-                                 gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.16})
-    a1.plot(tr['exit_time'], eq, color=ACC, lw=1.4)
-    a1.axvspan(split, tr['exit_time'].iloc[-1], color='#f4efec', alpha=1.0, zorder=0)
-    a1.text(split, eq.max() * 0.97, '  out-of-sample', color=MUTED, fontsize=11, va='top')
-    a1.set_ylabel('equity (x)')
-    a1.set_yscale('log')
-    a1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f'{v:.1f}x'))
-    a1.yaxis.set_minor_formatter(NullFormatter())
-    a1.yaxis.set_major_locator(FixedLocator([1.0, 1.5, 2.0, 2.5, 3.0, 3.5]))
-    a1.yaxis.set_minor_locator(FixedLocator([]))
-    a1.set_title('XRP perp, 1h, 587 trades')
-    _clean(a1)
-    a2.fill_between(tr['exit_time'], dd, 0, color=BAD, alpha=0.35, lw=0)
-    a2.set_ylabel('drawdown %')
-    a2.set_ylim(min(dd.min() * 1.1, -1), 0.5)
-    a2.axvspan(split, tr['exit_time'].iloc[-1], color='#f4efec', alpha=1.0, zorder=0)
-    _clean(a2)
-    fig.tight_layout()
-    fig.savefig(f'{out}/equity_1h.png', dpi=170)
-    plt.close(fig)
 
-    # 2. win rate vs target
-    rt = S['1h']['rmult_table']
-    x = np.arange(len(rt))
-    fig, ax = plt.subplots(figsize=(7.4, 4.5))
-    ax.bar(x - 0.19, [r['full']['win_rate'] for r in rt], width=0.36, color='#c0bebf', label='win rate %')
-    ax.bar(x + 0.19, [r['oos']['win_rate'] for r in rt], width=0.36, color=ACC,
-           label='win rate % (out-of-sample)')
-    ax.set_xticks(x)
-    ax.set_xticklabels([f'{r["rmult"]:g}R' for r in rt])
-    ax.set_ylabel('win rate %')
-    ax.set_ylim(0, 100)
+def winrate(summary, out):
+    w = summary['winrate_vs_target']
+    x = [d['rmult'] for d in w]
+    fig, ax = plt.subplots(figsize=(7.2, 2.8))
+    ax.plot(x, [d['win_rate'] for d in w], '-o', color=MUTED, lw=1.6, ms=5)
+    ax.set_ylabel('Win rate %', color=MUTED)
+    ax.set_ylim(30, 90)
     ax2 = ax.twinx()
-    ax2.plot(x, [r['full']['expectancy_R'] for r in rt], color=FG, marker='o', lw=2, label='expectancy R')
-    ax2.plot(x, [r['oos']['expectancy_R'] for r in rt], color=ACC, marker='o', lw=1.6, ls='--',
-             label='expectancy R (OOS)')
-    ax2.axhline(0, color=FG, lw=0.6, alpha=0.4)
-    ax2.set_ylabel('expectancy per trade (R)')
-    for i, r in enumerate(rt):
-        ax.text(i - 0.19, r['full']['win_rate'] + 2, f'{r["full"]["win_rate"]:.0f}', ha='center',
-                color=FG, fontsize=11)
-        ax2.text(i, r['full']['expectancy_R'] + 0.028, f'{r["full"]["expectancy_R"]:.2f}',
-                 color=FG, fontsize=11, ha='center')
-    h1, l1 = ax.get_legend_handles_labels()
-    h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc='upper center', bbox_to_anchor=(0.5, -0.13), ncol=2, fontsize=11)
-    ax.set_title('Win rate is a dial')
-    _clean(ax)
-    ax2.spines['top'].set_visible(False)
-    fig.tight_layout(rect=(0, 0.02, 1, 1))
-    fig.savefig(f'{out}/winrate_vs_target.png', dpi=170)
-    plt.close(fig)
+    ax2.plot(x, [d['expectancy_R'] for d in w], '-o', color=ACC, lw=1.8, ms=5)
+    ax2.axhline(0, color=BAD, lw=0.8, ls=':')
+    ax2.set_ylabel('R per trade', color=ACC)
+    ax2.grid(False)
+    ax.set_xlabel('Target, in multiples of the stop distance (R)')
+    ax.set_title('Win rate and expectancy by target  ·  corrected rules, 1h', loc='left', fontsize=10, pad=8)
+    for a in (ax, ax2):
+        a.spines[['top']].set_visible(False)
+    plt.tight_layout()
+    plt.savefig(os.path.join(out, 'figures', 'winrate_vs_target.png'), bbox_inches='tight')
+    plt.close()
 
-    # 3. parameter grid
-    fig, axes = plt.subplots(1, 2, figsize=(8.2, 4.3), sharex=True, sharey=True)
-    for ax, lab, title in zip(axes, ['4h', '1h'], ['4h', '1h']):
-        g = pd.read_csv(os.path.join(res_dir, f'grid_{lab}.csv'))
-        ok = (g.is_expectancy_R > 0) & (g.oos_expectancy_R > 0)
-        ax.scatter(g.loc[ok, 'is_expectancy_R'], g.loc[ok, 'oos_expectancy_R'], s=34, color=GOOD,
-                   alpha=0.8, label=f'positive both ({int(ok.sum())}/{len(g)})')
-        ax.scatter(g.loc[~ok, 'is_expectancy_R'], g.loc[~ok, 'oos_expectancy_R'], s=34, color=BAD,
-                   alpha=0.8, label=f'not both ({int((~ok).sum())}/{len(g)})')
-        ax.axhline(0, color=FG, lw=0.7, alpha=0.5)
-        ax.axvline(0, color=FG, lw=0.7, alpha=0.5)
-        ax.set_title(title)
-        ax.set_xlabel('in-sample expectancy (R)')
-        ax.legend(fontsize=9, loc='lower right')
-        _clean(ax)
-    axes[0].set_ylabel('out-of-sample expectancy (R)')
-    fig.text(0.5, 0.005, 'out-of-sample against in-sample expectancy, 48 settings each',
-             fontsize=11, color=MUTED, ha='center')
-    fig.tight_layout(rect=(0, 0.05, 1, 1))
-    fig.savefig(f'{out}/parameter_grid.png', dpi=170)
-    plt.close(fig)
 
-    # 4. yearly
-    y1 = pd.DataFrame(S['1h']['yearly'])
-    y4 = pd.DataFrame(S['4h']['yearly'])
-    fig, ax = plt.subplots(figsize=(7.4, 4.0))
-    x = np.arange(len(y1))
-    ax.bar(x - 0.2, y1['expectancy_R'], width=0.4, color=ACC, label='1h expectancy (R/trade)')
-    ax.bar(x + 0.2, y4['expectancy_R'], width=0.4, color='#c0bebf', label='4h expectancy (R/trade)')
-    for i in range(len(y1)):
-        ax.text(i - 0.2, y1['expectancy_R'][i] + 0.012, f'{y1["n"][i]}', ha='center', fontsize=10,
-                color=MUTED)
-    ax.axhline(0, color=FG, lw=0.7, alpha=0.5)
-    ax.set_xticks(x)
-    ax.set_xticklabels(y1['year'])
-    ax.set_ylabel('expectancy (R)')
-    ax.legend(fontsize=11)
-    ax.set_title('Expectancy by year')
+def grid(summary, out):
+    import pandas as pd
+    g = pd.read_csv(os.path.join(out, 'grid_1h.csv'))
+    fig, ax = plt.subplots(figsize=(7.2, 3.0))
+    ax.scatter(g['is_exp'], g['oos_exp'], s=16, color=ACC, alpha=0.75)
+    lim = [-0.15, 0.35]
+    ax.plot(lim, lim, color=MUTED, lw=0.8, ls=':')
+    ax.axhline(0, color=BAD, lw=0.8)
+    ax.axvline(0, color=BAD, lw=0.8)
+    ax.set_xlim(*lim)
+    ax.set_ylim(*lim)
+    ax.set_xlabel('In-sample expectancy, R')
+    ax.set_ylabel('Out-of-sample, R')
+    ax.set_title(f"{len(g)} parameter settings  ·  {summary['1h']['grid']['positive_both']} positive in both",
+                 loc='left', fontsize=10, pad=8)
     _clean(ax)
-    fig.tight_layout()
-    fig.savefig(f'{out}/yearly.png', dpi=170)
-    plt.close(fig)
-    print('figures:', sorted(os.listdir(out)))
+    plt.tight_layout()
+    plt.savefig(os.path.join(out, 'figures', 'parameter_grid.png'), bbox_inches='tight')
+    plt.close()
+
+
+def yearly(summary, out):
+    y = summary['yearly']
+    ks = list(y)
+    fig, ax = plt.subplots(figsize=(7.2, 2.4))
+    ax.bar(ks, [y[k] for k in ks], color=[ACC if y[k] > 0 else BAD for k in ks], width=0.65)
+    ax.axhline(0, color=FG, lw=0.8)
+    ax.set_ylabel('R')
+    ax.set_title('Total R by year, corrected rules', loc='left', fontsize=10, pad=8)
+    _clean(ax)
+    plt.tight_layout()
+    plt.savefig(os.path.join(out, 'figures', 'yearly.png'), bbox_inches='tight')
+    plt.close()
+
+
+def all_figures(trades, summary, out):
+    os.makedirs(os.path.join(out, 'figures'), exist_ok=True)
+    equity(trades['1h'], summary, out)
+    winrate(summary, out)
+    grid(summary, out)
+    yearly(summary, out)
