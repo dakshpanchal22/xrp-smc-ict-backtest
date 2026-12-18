@@ -13,10 +13,13 @@ import json
 
 # ---------------------------------------------------------------- data
 
-def load(path):
-    df = pd.read_csv(path, header=None,
-                     names=['ts', 'o', 'h', 'l', 'c', 'vol', 'volccy', 'volquote', 'confirm'])
-    df = df[df['confirm'] == 1].drop_duplicates('ts').sort_values('ts').reset_index(drop=True)
+def load(path, unit='s'):
+    df = pd.read_csv(path)
+    df = df.rename(columns={'open':'o','high':'h','low':'l','close':'c','volume':'vol'})
+    df['ts'] = df['ts'].astype('int64')
+    if unit == 's':
+        df['ts'] = df['ts'] * 1000
+    df = df.drop_duplicates('ts').sort_values('ts').reset_index(drop=True)
     df['dt'] = pd.to_datetime(df['ts'], unit='ms', utc=True)
     for col in ['o', 'h', 'l', 'c', 'vol']:
         df[col] = df[col].astype(float)
@@ -70,6 +73,7 @@ def build_ctx(df, k=2):
         last_sh[t] = ch
         last_sl[t] = cl
     return dict(df=df, o=o, h=h, l=l, c=c, ts=df['ts'].values, dt=df['dt'].values,
+                hour=df['dt'].dt.hour.values,
                 n=n, k=k, atr=atr_wilder(h, l, c, 14), last_sh=last_sh, last_sl=last_sl,
                 trend=daily_trend(df))
 
@@ -87,10 +91,24 @@ DEFAULTS = dict(
     stop_buffer_atr=0.10,
     min_risk_pct=0.0025, # skip setups whose stop distance is under 0.25% of price
     max_hold=None,       # bars; None = exit only at stop/target
-    fee=0.0005,          # taker, per side
+    fee=0.0005,          # taker, per side (legacy symmetric cost)
     slip=0.0002,         # per side
+    entry_cost=None,     # fraction of notional, all-in (fee incl tax). None -> fee
+    exit_cost=None,      # fraction of notional, all-in (fee incl tax). None -> fee
+    stop_slip=0.0002,    # extra slippage on market exits (stop / forced flat)
     funding_8h=0.0001,   # per 8h funding event, paid by longs when positive
+    flat_hour=None,      # UTC hour at whose bar close every position is forced flat
+    entry_cutoff_h=0,    # no new entries in this many hours before flat_hour
+    daily_loss_limit_R=None,  # stop trading for the UTC day after this many R lost
+    weekly_loss_limit_R=None, # stop trading for the UTC week after this many R lost
+    consec_loss_halt=None,    # after this many losses in a row, stand down to the next UTC week
     same_bar_stop=False,
+    fill_before_invalidation=False,  # a resting limit fills intra-bar, before a close-based cancel
+    zone_invalidate_exit=False,      # after a fill, leave at the close of a bar that closes through the zone
+    flat_on_fill_bar=True,           # a fill on the flat-hour bar is closed at that bar's close
+    allow_setup_on_exit_bar=True,    # a trade that closes on bar t can be followed by a new setup at t's close
+    entry_at_close=False,            # no resting order: enter at the close of the confirming bar
+    breakeven_at_R=None,  # move the stop to entry once this much R is seen (applied next bar)
     fill_margin=0.0,      # price must trade this far through the limit for a fill
     min_risk_atr=0.0,     # stop distance must be at least this many ATR
     warmup=300,
@@ -109,12 +127,29 @@ def simulate(ctx, p=None, trades_out=None):
     pos = None
     pend = None
     start = max(q['warmup'], 20)
+    hour = ctx['hour']
+    day_of = pd.to_datetime(ctx['ts'], unit='ms', utc=True).floor('1D')
+    day_R = {}
+    week_of = pd.to_datetime(ctx['ts'], unit='ms', utc=True).to_period('W').values
+    week_R = {}
+    consec = [0]
+    halt_week = [None]
+    blocked_hours = set()
+    if q['flat_hour'] is not None:
+        for hh in range(q['entry_cutoff_h'] + 1):
+            blocked_hours.add((q['flat_hour'] - hh) % 24)
 
+    def is_blocked(t):
+        return q['flat_hour'] is not None and hour[t] in blocked_hours
+
+    ec = q['entry_cost'] if q['entry_cost'] is not None else q['fee']
+    xc = q['exit_cost'] if q['exit_cost'] is not None else q['fee']
     def close_trade(t, exit_px, reason):
+        slip_x = q['stop_slip'] if reason in ('stop', 'flat') else 0.0
         d = pos['dir']
         risk = pos['risk']
         gross = d * (exit_px - pos['entry']) / risk
-        cost = 2 * fee_slip * pos['entry'] / risk
+        cost = (ec + xc + slip_x) * pos['entry'] / risk
         # funding: events at 00/08/16 UTC inside the hold
         t0, t1 = pos['entry_ts'], ts[t]
         nf = 0
@@ -122,6 +157,14 @@ def simulate(ctx, p=None, trades_out=None):
             nf = int(t1 // 28800000) - int(t0 // 28800000)
         fund = q['funding_8h'] * nf * pos['entry'] / risk * d
         net = gross - cost - fund
+        day_R[day_of[t]] = day_R.get(day_of[t], 0.0) + net
+        week_R[week_of[t]] = week_R.get(week_of[t], 0.0) + net
+        if net > 0:
+            consec[0] = 0
+        else:
+            consec[0] += 1
+            if q['consec_loss_halt'] and consec[0] >= q['consec_loss_halt']:
+                halt_week[0] = week_of[t]
         trades.append(dict(
             entry_time=str(pd.Timestamp(pos['entry_ts'], unit='ms', tz='UTC')),
             exit_time=str(pd.Timestamp(ts[t], unit='ms', tz='UTC')),
@@ -152,16 +195,57 @@ def simulate(ctx, p=None, trades_out=None):
                 exit_px = max(tgt, o[t]) if (d > 0 and o[t] > tgt) else (
                     min(tgt, o[t]) if (d < 0 and o[t] < tgt) else tgt)
                 reason = 'target'
+            elif q['zone_invalidate_exit'] and ((d > 0 and c[t] < pos.get('zone_bot', -np.inf)) or
+                                                (d < 0 and c[t] > pos.get('zone_top', np.inf))):
+                exit_px, reason = c[t], 'invalidate'
+            elif q['flat_hour'] is not None and hour[t] == q['flat_hour']:
+                exit_px, reason = c[t], 'flat'
             elif q['max_hold'] and (t - pos['entry_bar']) >= q['max_hold']:
                 exit_px, reason = c[t], 'time'
             if exit_px is not None:
                 close_trade(t, exit_px, reason)
                 pos = None
-            continue
+                if q['allow_setup_on_exit_bar']:
+                    pass                      # fall through: a new setup may arm at this close
+                else:
+                    continue
+            else:
+                if q['breakeven_at_R'] and not pos.get('be_moved'):
+                    d0 = pos['dir']
+                    fav = (h[t] - pos['entry']) if d0 > 0 else (pos['entry'] - l[t])
+                    if fav >= q['breakeven_at_R'] * pos['risk']:
+                        pos['stop'] = pos['entry']
+                        pos['be_moved'] = True
+                continue
 
         # ---------------- pending setup ----------------
         if pend is not None:
             d = pend['dir']
+            if is_blocked(t) and (not q['fill_before_invalidation'] or pend['stage'] != 'retest'):
+                pend = None
+                continue
+            if q['fill_before_invalidation'] and pend['stage'] == 'retest':
+                _filled = (l[t] <= pend['limit']) if d > 0 else (h[t] >= pend['limit'])
+                if _filled:
+                    entry = min(o[t], pend['limit']) if d > 0 else max(o[t], pend['limit'])
+                    stop = pend.get('stop') if pend.get('stop') is not None else pend['sweep_ext'] - d * q['stop_buffer_atr'] * atr[t]
+                    risk = (entry - stop) * d
+                    if risk > 0 and risk >= q['min_risk_atr'] * atr[t]:
+                        pos = dict(dir=d, entry=entry, stop=stop, risk=risk,
+                                   target=entry + d * q['rmult'] * risk,
+                                   entry_bar=t, entry_ts=ts[t], sweep_ts=pend['sweep_ts'],
+                                   zone_bot=pend['zone_bot'], zone_top=pend['zone_top'])
+                        if q['same_bar_stop'] and ((l[t] <= stop) if d > 0 else (h[t] >= stop)):
+                            close_trade(t, stop, 'stop')
+                            pos = None
+                        elif q['same_bar_stop'] and ((h[t] >= pos['target']) if d > 0 else (l[t] <= pos['target'])):
+                            close_trade(t, pos['target'], 'target')
+                            pos = None
+                    pend = None
+                    continue
+                if is_blocked(t):
+                    pend = None
+                    continue
             # invalidation: structure broken before the order filled
             if d > 0:
                 if c[t] < pend['zone_bot'] or l[t] < pend['sweep_ext']:
@@ -194,8 +278,24 @@ def simulate(ctx, p=None, trades_out=None):
                         ok = True
                     if ok:
                         zb, zt = fvg
+                        _lim = (zb + zt) / 2
+                        _stop = pend['sweep_ext'] - d * q['stop_buffer_atr'] * atr[t]
+                        if abs(_lim - _stop) / _lim < q['min_risk_pct']:
+                            pend = None
+                            continue
                         pend.update(stage='retest', zone_bot=zb, zone_top=zt,
-                                    limit=(zb + zt) / 2, expiry=t + q['entry_window'])
+                                    limit=_lim, expiry=t + q['entry_window'], stop=_stop)
+                        if q['entry_at_close']:
+                            entry = c[t]
+                            stop = pend['sweep_ext'] - d * q['stop_buffer_atr'] * atr[t]
+                            risk = (entry - stop) * d
+                            if risk > 0 and risk / entry >= q['min_risk_pct']:
+                                pos = dict(dir=d, entry=entry, stop=stop, risk=risk,
+                                           target=entry + d * q['rmult'] * risk,
+                                           entry_bar=t, entry_ts=ts[t], sweep_ts=pend['sweep_ts'],
+                                           zone_bot=zb, zone_top=zt)
+                            pend = None
+                            continue
                 elif t - pend['sweep_bar'] > q['fvg_window']:
                     pend = None
                 continue
@@ -203,15 +303,19 @@ def simulate(ctx, p=None, trades_out=None):
             filled = (l[t] <= pend['limit'] * (1 - q['fill_margin'])) if d > 0 else (h[t] >= pend['limit'] * (1 + q['fill_margin']))
             if filled:
                 entry = min(o[t], pend['limit']) if d > 0 else max(o[t], pend['limit'])
-                stop = pend['sweep_ext'] - d * q['stop_buffer_atr'] * atr[t]
+                stop = pend.get('stop') if pend.get('stop') is not None else pend['sweep_ext'] - d * q['stop_buffer_atr'] * atr[t]
                 risk = (entry - stop) * d
-                if risk > 0 and risk / entry >= q['min_risk_pct'] and risk >= q['min_risk_atr'] * atr[t]:
+                if risk > 0 and risk >= q['min_risk_atr'] * atr[t]:
                     pos = dict(dir=d, entry=entry, stop=stop, risk=risk,
                                target=entry + d * q['rmult'] * risk,
-                               entry_bar=t, entry_ts=ts[t], sweep_ts=pend['sweep_ts'])
+                               entry_bar=t, entry_ts=ts[t], sweep_ts=pend['sweep_ts'],
+                               zone_bot=pend['zone_bot'], zone_top=pend['zone_top'])
                     if q['same_bar_stop'] and ((l[t] <= stop) if d > 0 else (h[t] >= stop)):
                         close_trade(t, stop, 'stop')
                         pos = None
+                if pos is not None and q['flat_on_fill_bar'] and q['flat_hour'] is not None and hour[t] == q['flat_hour']:
+                    close_trade(t, c[t], 'flat')
+                    pos = None
                 pend = None
                 continue
             if t >= pend['expiry']:
@@ -219,6 +323,14 @@ def simulate(ctx, p=None, trades_out=None):
             continue
 
         # ---------------- flat: look for a setup ----------------
+        if is_blocked(t):
+            continue
+        if q['daily_loss_limit_R'] is not None and day_R.get(day_of[t], 0.0) <= -q['daily_loss_limit_R']:
+            continue
+        if q['weekly_loss_limit_R'] is not None and week_R.get(week_of[t], 0.0) <= -q['weekly_loss_limit_R']:
+            continue
+        if halt_week[0] is not None and week_of[t] == halt_week[0]:
+            continue
         if q['use_trend']:
             tr = trend[t]
         else:
@@ -308,7 +420,30 @@ def metrics(trades, ctx, start_ts, end_ts, risk_frac=0.01, col='net_R'):
         expectancy_ci95=_boot(r),
         win_rate_ci95=[round(100*float(x),1) for x in _boot_prop(r>0)],
         cost_per_trade_R=round(float((tr['cost_R'] + tr['funding_R']).mean()), 4),
+        exposure_pct=round(100 * float(tr['hours_held'].sum()) / max(1.0, (end_ts - start_ts).total_seconds() / 3600), 1),
+        max_consec_losses=_max_consec(r <= 0),
+        worst_day_R=round(float(_worst_day(tr)), 3),
+        underwater_pct=round(100 * float(_underwater(eq)), 1),
+        n_days=int(len(dret)),
     )
+
+
+def _max_consec(mask):
+    best = cur = 0
+    for m in mask:
+        cur = cur + 1 if m else 0
+        best = max(best, cur)
+    return int(best)
+
+
+def _worst_day(tr):
+    g = tr.groupby(pd.to_datetime(tr['exit_time']).dt.floor('1D'))['net_R'].sum()
+    return g.min() if len(g) else 0.0
+
+
+def _underwater(eq):
+    peak = np.maximum.accumulate(eq)
+    return float((eq < peak).mean())
 
 
 def _boot(r, n=10000, seed=3):
