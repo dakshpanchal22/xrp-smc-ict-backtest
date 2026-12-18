@@ -1,16 +1,14 @@
-# Tables, corrected
+# Tables
 
-Every number below comes from the corrected engine, where a resting order fills before
-anything the bar's close can tell you. The superseded version of this file reported
-+0.219R on 587 trades for 1h. See BUG.md.
+Every number below comes from the corrected engine, where a resting order fills before anything the bar's close can tell you. The superseded version of this file reported +0.219R on 587 trades for 1h. See BUG.md.
 
-## Headline, all three books
+## Headline
 
 | Book | Trades | Win rate | Expectancy | Profit factor | Max DD (1% risk) | Sharpe | t | 95% CI |
 |---|---|---|---|---|---|---|---|---|
-| OKX XRP 1h, 7 years | 826 | 37.5% | +0.029R | 1.04 | -28.6% | 0.22 | 0.56 | [-0.07, 0.126] |
-| OKX XRP 4h, 7 years | 189 | 33.3% | -0.046R | 0.93 | -24.9% | -0.15 | -0.44 | [-0.25, 0.158] |
-| OKX ETH 1h, 7 years | 891 | 37.5% | +0.022R | 1.03 | -38.8% | 0.18 | 0.45 | [-0.071, 0.118] |
+| XRP 1h | 826 | 37.5% | +0.029R | 1.04 | -28.6% | 0.22 | 0.56 | [-0.07, 0.126] |
+| XRP 4h | 189 | 33.3% | -0.046R | 0.93 | -24.9% | -0.15 | -0.44 | [-0.25, 0.158] |
+| ETH 1h | 891 | 37.5% | +0.022R | 1.03 | -38.8% | 0.18 | 0.45 | [-0.071, 0.118] |
 
 ## In sample and out of sample
 
@@ -23,9 +21,7 @@ anything the bar's close can tell you. The superseded version of this file repor
 | ETH 1h | in sample | 624 | 37.7% | +0.033R | 1.05 | -26.7% | 0.56 |
 | ETH 1h | out of sample | 267 | 37.1% | -0.004R | 0.99 | -26.6% | -0.05 |
 
-Split points: 1h 2024-11-14 23:00:00, 4h 2024-11-15 00:00:00, ETH 2024-11-13 04:00:00.
-
-## Win rate against target, XRP 1h, corrected
+## Win rate against target, XRP 1h
 
 | Target | Trades | Win rate | Expectancy | t |
 |---|---|---|---|---|
@@ -36,10 +32,7 @@ Split points: 1h 2024-11-14 23:00:00, 4h 2024-11-15 00:00:00, ETH 2024-11-13 04:
 | 2.5R | 771 | 32.3% | +0.032R | 0.54 |
 | 3.0R | 696 | 29.0% | +0.062R | 0.89 |
 
-## Parameter grid, XRP 1h, corrected
-
-54 settings: fvg_window 4/8/12, entry_window 8/16, stop buffer 0.05/0.1/0.2 ATR,
-target 1.5/2/2.5R.
+## Parameter grid, XRP 1h
 
 {
  "configs": 54,
